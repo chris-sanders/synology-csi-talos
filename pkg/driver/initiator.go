@@ -93,20 +93,22 @@ func parseSessions(lines string) []iscsiSession {
 	return sessions
 }
 
-func (t *tools) iscsiadm_session() []iscsiSession {
+// iscsiadm_session lists the active sessions. Having none is not an error, but
+// failing to find out is: callers must not read it as "no session", or a logout
+// would be skipped for a session that is still there.
+func (t *tools) iscsiadm_session() ([]iscsiSession, error) {
 	cmd := t.iscsiadm("-m", "session")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		exitErr, ok := err.(utilexec.ExitError)
 		if ok && exitErr.ExitStatus() == 21 { // iscsiadm: No active sessions
 			log.Info("No active iscsi session found.")
-		} else {
-			log.Errorf("Failed to run iscsiadm session: %v", err)
+			return []iscsiSession{}, nil
 		}
-		return []iscsiSession{}
+		return nil, fmt.Errorf("failed to run iscsiadm session: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	return parseSessions(string(out))
+	return parseSessions(string(out)), nil
 }
 
 func (t *tools) iscsiadm_discovery(portal string) error {
@@ -152,6 +154,10 @@ func (t *tools) iscsiadm_update_node_startup(iqn, portal string) error {
 }
 
 func (t *tools) iscsiadm_logout(iqn string) error {
+	// Without a target name iscsiadm logs out of every target on the node.
+	if iqn == "" {
+		return errors.New("refusing to log out without a target name")
+	}
 	cmd := t.iscsiadm(
 		"-m", "node",
 		"--targetname", iqn,
@@ -172,15 +178,33 @@ func (t *tools) iscsiadm_logout(iqn string) error {
 // for every portal the DSM reports for the target, not only the one that gets
 // logged in to, and the target belongs to this one volume: none of them has a
 // use once it is detached.
+//
+// A target with no records is not an error: there is nothing left to remove.
 func (t *tools) iscsiadm_delete_node(iqn string) error {
+	// A delete with no target name is a delete of every record on the node.
+	if iqn == "" {
+		return errors.New("refusing to delete node records without a target name")
+	}
 	cmd := t.iscsiadm(
 		"-m", "node",
 		"--targetname", iqn,
 		"-o", "delete")
-	if _, err := cmd.CombinedOutput(); err != nil {
-		return err
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		exitErr, ok := err.(utilexec.ExitError)
+		if (ok && exitErr.ExitStatus() == 21) || strings.Contains(string(out), "No records found") {
+			return nil
+		}
+		return fmt.Errorf("%s (%w)", strings.TrimSpace(string(out)), err)
 	}
 	return nil
+}
+
+// sessionUsesNodeRecords says whether iscsiadm refused to delete node records
+// because their target has a session.
+func sessionUsesNodeRecords(err error) bool {
+	var exitErr utilexec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitStatus() == 15
 }
 
 // blockdev_flushbufs writes out anything the kernel still holds for a block
@@ -211,20 +235,26 @@ func (t *tools) iscsiadm_rescan(iqn string) error {
 	return nil
 }
 
-func (t *tools) hasSession(targetIqn string, portal string) bool {
-	sessions := t.iscsiadm_session()
+func (t *tools) hasSession(targetIqn string, portal string) (bool, error) {
+	sessions, err := t.iscsiadm_session()
+	if err != nil {
+		return false, err
+	}
 
 	for _, s := range sessions {
 		if targetIqn == s.Iqn && (portal == s.Portal || portal == "") {
-			return true
+			return true, nil
 		}
 	}
 
-	return false
+	return false, nil
 }
 
-func (t *tools) listSessionsByIqn(targetIqn string) (matchedSessions []iscsiSession) {
-	sessions := t.iscsiadm_session()
+func (t *tools) listSessionsByIqn(targetIqn string) (matchedSessions []iscsiSession, err error) {
+	sessions, err := t.iscsiadm_session()
+	if err != nil {
+		return nil, err
+	}
 
 	for _, s := range sessions {
 		if targetIqn == s.Iqn {
@@ -232,23 +262,27 @@ func (t *tools) listSessionsByIqn(targetIqn string) (matchedSessions []iscsiSess
 		}
 	}
 
-	return matchedSessions
+	return matchedSessions, nil
 }
 
-func (d *initiatorDriver) login(targetIqn string, portal string) error {
-	if d.tools.hasSession(targetIqn, portal) {
+// login logs the node in to the target through the portal, unless it is already.
+// opened is whether this call made a session.
+func (d *initiatorDriver) login(targetIqn string, portal string) (opened bool, err error) {
+	if exists, err := d.tools.hasSession(targetIqn, portal); err != nil {
+		return false, err
+	} else if exists {
 		log.Infof("Session[%s] already exists.", targetIqn)
-		return nil
+		return false, nil
 	}
 
 	if err := d.tools.iscsiadm_discovery(portal); err != nil {
 		log.Errorf("Failed to discover portal [%s]: %v", portal, err)
-		return err
+		return false, err
 	}
 
 	if err := d.tools.iscsiadm_login(targetIqn, portal); err != nil {
 		log.Errorf("Failed in login of the target: %v", err)
-		return err
+		return false, err
 	}
 
 	if err := d.tools.iscsiadm_update_node_startup(targetIqn, portal); err != nil {
@@ -257,13 +291,17 @@ func (d *initiatorDriver) login(targetIqn string, portal string) error {
 
 	log.Infof("Login target portal [%s], iqn [%s].", portal, targetIqn)
 
-	return nil
+	return true, nil
 }
 
 // logout ends every session of the target, whichever portals they are on, and
 // removes its node records.
 func (d *initiatorDriver) logout(targetIqn string) error {
-	if d.tools.hasSession(targetIqn, "") {
+	exists, err := d.tools.hasSession(targetIqn, "")
+	if err != nil {
+		return err
+	}
+	if exists {
 		if err := d.tools.iscsiadm_logout(targetIqn); err != nil {
 			log.Errorf("Failed in logout of the target.\nTarget [%s], Err[%v]", targetIqn, err)
 			return err
@@ -278,6 +316,9 @@ func (d *initiatorDriver) logout(targetIqn string) error {
 	// the record is not, so returning early on "no session" would skip the
 	// cleanup precisely when it is needed.
 	if err := d.tools.iscsiadm_delete_node(targetIqn); err != nil {
+		if sessionUsesNodeRecords(err) {
+			return fmt.Errorf("a session is still using the node records of target [%s]: %v", targetIqn, err)
+		}
 		// Not fatal. The volume is detached either way; what is left behind is
 		// a record that makes noise rather than one that breaks anything.
 		log.Warnf("Failed to remove the iSCSI node records for target [%s], "+
@@ -288,7 +329,11 @@ func (d *initiatorDriver) logout(targetIqn string) error {
 }
 
 func (d *initiatorDriver) rescan(targetIqn string) error {
-	if !d.tools.hasSession(targetIqn, "") {
+	exists, err := d.tools.hasSession(targetIqn, "")
+	if err != nil {
+		return err
+	}
+	if !exists {
 		msg := fmt.Sprintf("Session[%s] doesn't exist.", targetIqn)
 		log.Error(msg)
 		return errors.New(msg)

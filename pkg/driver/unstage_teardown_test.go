@@ -19,15 +19,24 @@ type recordingExecutor struct {
 	// fail makes any command whose joined form contains this substring return
 	// an error.
 	fail string
+	// failStatus, if set, makes the failing command exit with this status, as
+	// iscsiadm does for "nothing found" (21); failOutput is what it prints.
+	failStatus int
+	failOutput string
 	// sessionOutput is what `iscsiadm -m session` reports.
 	sessionOutput string
 	// defaultOutput is what every other command prints.
 	defaultOutput string
+	// onCommand, if set, is called with each command as it is started.
+	onCommand func(line string)
 }
 
 func (e *recordingExecutor) Command(cmd string, args ...string) utilexec.Cmd {
 	line := strings.TrimSpace(cmd + " " + strings.Join(args, " "))
 	e.ran = append(e.ran, line)
+	if e.onCommand != nil {
+		e.onCommand(line)
+	}
 
 	out := e.defaultOutput
 	if cmd == "iscsiadm" && len(args) >= 2 && args[0] == "-m" && args[1] == "session" {
@@ -38,6 +47,9 @@ func (e *recordingExecutor) Command(cmd string, args ...string) utilexec.Cmd {
 		CombinedOutputScript: []testingexec.FakeAction{
 			func() ([]byte, []byte, error) {
 				if e.fail != "" && strings.Contains(line, e.fail) {
+					if e.failStatus != 0 {
+						return []byte(e.failOutput), nil, testingexec.FakeExitError{Status: e.failStatus}
+					}
 					return []byte("boom"), nil, fmt.Errorf("command failed")
 				}
 				return []byte(out), nil, nil
@@ -116,6 +128,85 @@ func TestLogoutSucceedsWhenTheRecordCannotBeRemoved(t *testing.T) {
 	e := &recordingExecutor{sessionOutput: sessionLine(testIqn), fail: "-o delete"}
 	if err := newTestInitiator(e).logout(testIqn); err != nil {
 		t.Errorf("a record that could not be removed should not fail the unstage, got %v", err)
+	}
+}
+
+// iscsiadm refuses to delete the records of a target that has a session. The
+// target is still logged in then, whatever the logout said.
+func TestLogoutReportsRecordsThatASessionStillUses(t *testing.T) {
+	e := &recordingExecutor{sessionOutput: sessionLine(testIqn), fail: "-o delete",
+		failStatus: 15, failOutput: "iscsiadm: This command will remove the record, but a session is using it."}
+	if err := newTestInitiator(e).logout(testIqn); err == nil {
+		t.Error("expected an error when a session is still using the records")
+	}
+}
+
+// Not being able to list the sessions is not the same as having none: reading
+// it as none would skip the logout and report the volume unstaged.
+func TestLogoutReportsASessionListingFailure(t *testing.T) {
+	e := &recordingExecutor{fail: "-m session"}
+	if err := newTestInitiator(e).logout(testIqn); err == nil {
+		t.Fatal("expected an error when the sessions cannot be listed")
+	}
+	if e.find("--logout") >= 0 || e.find("-o delete") >= 0 {
+		t.Errorf("expected neither a logout nor a record removal, ran: %v", e.ran)
+	}
+}
+
+// iscsiadm exits with 21 when there are no sessions, which is a normal state.
+func TestLogoutTreatsNoActiveSessionsAsEmpty(t *testing.T) {
+	e := &recordingExecutor{fail: "-m session", failStatus: 21, failOutput: "iscsiadm: No active sessions."}
+	if err := newTestInitiator(e).logout(testIqn); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if e.find("--logout") >= 0 {
+		t.Errorf("did not expect a logout with no sessions, ran: %v", e.ran)
+	}
+	if e.find("-o delete") < 0 {
+		t.Errorf("expected the node record to be removed, ran: %v", e.ran)
+	}
+}
+
+func TestLogoutFailsWhenTheSessionCannotBeEnded(t *testing.T) {
+	e := &recordingExecutor{sessionOutput: sessionLine(testIqn), fail: "--logout"}
+	if err := newTestInitiator(e).logout(testIqn); err == nil {
+		t.Fatal("expected the failed logout to be reported")
+	}
+	if e.find("-o delete") >= 0 {
+		t.Errorf("the record must outlive a logout that failed, ran: %v", e.ran)
+	}
+}
+
+// Having no records is the state a delete is after, as when the login never got
+// as far as creating one. Any other failure is for the caller to weigh.
+func TestDeletingNodeRecordsReportsOnlyRealFailures(t *testing.T) {
+	for name, tt := range map[string]struct {
+		e       *recordingExecutor
+		wantErr bool
+	}{
+		"exit status 21": {&recordingExecutor{fail: "-o delete", failStatus: 21}, false},
+		"message alone":  {&recordingExecutor{fail: "-o delete", failStatus: 1, failOutput: "iscsiadm: No records found"}, false},
+		"other failure":  {&recordingExecutor{fail: "-o delete"}, true},
+	} {
+		tools := NewTools(tt.e)
+		if err := tools.iscsiadm_delete_node(testIqn); (err != nil) != tt.wantErr {
+			t.Errorf("%s: got %v, want an error: %v", name, err, tt.wantErr)
+		}
+	}
+}
+
+// With no target name iscsiadm acts on every target on the node.
+func TestIscsiadmIsNeverAskedToActOnNoTarget(t *testing.T) {
+	e := &recordingExecutor{}
+	tools := NewTools(e)
+	if err := tools.iscsiadm_delete_node(""); err == nil {
+		t.Error("expected the delete of an empty target to be refused")
+	}
+	if err := tools.iscsiadm_logout(""); err == nil {
+		t.Error("expected the logout of an empty target to be refused")
+	}
+	if len(e.ran) != 0 {
+		t.Errorf("expected iscsiadm not to be run, ran: %v", e.ran)
 	}
 }
 
